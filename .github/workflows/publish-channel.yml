@@ -12,6 +12,9 @@ on:
         description: Validate and print the proposed manifest without publishing
         type: boolean
         default: false
+      expected_count:
+        description: Optional extra assertion on package file count (excluding SHA256SUMS)
+        type: string
       request_id:
         description: Optional correlation ID for the release entry point
         type: string
@@ -33,6 +36,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       APP_REPO: leochien0102/aether-proxy
       RELEASE_TAG: ${{ inputs.release_tag }}
+      EXPECTED_COUNT: ${{ inputs.expected_count }}
     steps:
       - uses: actions/checkout@v4 # channel only; never checkout app source
       - name: Download and validate the published formal Release
@@ -70,8 +74,9 @@ jobs:
               dest = Path('publisher') / path
               dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
               return data.decode()
+          makefiles = {}
           def fields(name):
-              text = fetch(name + '/Makefile')
+              text = makefiles[name] = fetch(name + '/Makefile')
               return tuple(re.search(r'^' + key + r':=(\S+)$', text, re.M)[1]
                            for key in ['PKG_VERSION', 'PKG_RELEASE'])
           names = ['aether-proxy', 'luci-app-aether-proxy', 'luci-i18n-aether-proxy-zh-cn', 'aether-xray', 'chinadns-ng',
@@ -83,15 +88,22 @@ jobs:
           fetch('tools/data/build.py')
           fetch('tools/data/gfw_static4.src.txt')
           sys.path.insert(0, 'publisher/tools')
-          from channel.build import ARCH_ALL, asset_name, canonical_version
+          from channel.build import ARCH_ALL, PACKAGE_NAMES, asset_name, canonical_version
+          if sorted(PACKAGE_NAMES) != sorted(names):
+              raise SystemExit('Tag package set differs from channel allowlist')
           version, revision = versions['aether-proxy']
           target = f'v{version}-r{revision}'
           if tag != target:
               raise SystemExit('Formal tag/version mismatch')
           sums_file = root / 'SHA256SUMS'
           files = {p.name for p in root.iterdir()} - {'SHA256SUMS'}
-          if len(files) != 18 or {p.name for p in root.iterdir()} != {a['name'] for a in release['assets']}:
-              raise SystemExit('Expected exactly 18 formal packages (plus optional SHA256SUMS)')
+          from scripts.formal_policy import package_slots
+          slots = package_slots(PACKAGE_NAMES, ARCH_ALL, makefiles)
+          expected_count = len(slots)
+          if os.environ.get('EXPECTED_COUNT') and os.environ['EXPECTED_COUNT'] != str(expected_count):
+              raise SystemExit('Expected count assertion differs from tag layout')
+          if len(files) != expected_count or {p.name for p in root.iterdir()} != {a['name'] for a in release['assets']}:
+              raise SystemExit(f'Expected exactly {expected_count} formal packages (plus optional SHA256SUMS)')
           inventory = None
           body = release.get('body') or ''
           marker = '<!-- aether-release-inventory-v1'
@@ -104,47 +116,49 @@ jobs:
                   raise SystemExit('Formal asset inventory does not match tag commit or assets')
               inventory = bound['assets']
           hashes = {}
-          for name in names:
-              for arch in (['all'] if name in ARCH_ALL else ['aarch64_generic', 'x86_64']):
-                  for kind in ['ipk', 'apk']:
-                      noarch = name in ARCH_ALL
-                      pattern = (rf'{re.escape(name)}_(\S+)_{arch}\.ipk' if kind == 'ipk'
-                                 else rf'{re.escape(name)}-(\S+){"" if noarch else "_" + arch}\.apk')
-                      matches = [(f, re.fullmatch(pattern, f)) for f in files]
-                      matches = [(f, m[1]) for f, m in matches if m]
-                      if len(matches) != 1:
-                          raise SystemExit(f'Missing/duplicate formal package {name}/{arch}/{kind}')
-                      filename, encoded_version = matches[0]
-                      pkg_version = inventory[filename]['version'] if inventory is not None else encoded_version
-                      if asset_name(pkg_version) != encoded_version:
-                          raise SystemExit('Formal asset version does not match its filename')
-                      if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]+', filename) or '..' in filename:
-                          raise SystemExit('Unsafe formal asset name')
-                      if name != names[2]:
-                          canonical_version(*versions[name], pkg_version)
-                      elif not re.fullmatch(r'[0-9][A-Za-z0-9.+~-]*', pkg_version):
-                          raise SystemExit('Invalid translation version')
-                      files.remove(filename)
-                      data = (root / filename).read_bytes()
-                      if not data:
-                          raise SystemExit('Empty formal asset')
-                      hashes[filename] = hashlib.sha256(data).hexdigest()
-                      if inventory is not None and hashes[filename] != inventory[filename]['sha256']:
-                          raise SystemExit('Formal inventory SHA-256 mismatch: ' + filename)
-                      # Restore the SDK filename, including the unsanitized package version.
-                      sdk_name = f'{name}-{pkg_version}.apk' if kind == 'apk' else f'{name}_{pkg_version}_{arch}.ipk'
-                      dest = Path('packages') / ('aarch64_generic' if noarch else arch) / 'formal' / sdk_name
-                      dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
+          for name, arch, kind in slots:
+              noarch = name in ARCH_ALL
+              pattern = (rf'{re.escape(name)}_(\S+)_{arch}\.ipk' if kind == 'ipk'
+                         else rf'{re.escape(name)}-(\S+){"" if noarch else "_" + arch}\.apk')
+              matches = [(f, re.fullmatch(pattern, f)) for f in files]
+              matches = [(f, m[1]) for f, m in matches if m]
+              if len(matches) != 1:
+                  raise SystemExit(f'Missing/duplicate formal package {name}/{arch}/{kind}')
+              filename, encoded_version = matches[0]
+              pkg_version = inventory[filename]['version'] if inventory is not None else encoded_version
+              if asset_name(pkg_version) != encoded_version:
+                  raise SystemExit('Formal asset version does not match its filename')
+              if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]+', filename) or '..' in filename:
+                  raise SystemExit('Unsafe formal asset name')
+              if name != names[2]:
+                  canonical_version(*versions[name], pkg_version)
+              elif not re.fullmatch(r'[0-9][A-Za-z0-9.+~-]*', pkg_version):
+                  raise SystemExit('Invalid translation version')
+              files.remove(filename)
+              data = (root / filename).read_bytes()
+              if not data:
+                  raise SystemExit('Empty formal asset')
+              hashes[filename] = hashlib.sha256(data).hexdigest()
+              if inventory is not None and hashes[filename] != inventory[filename]['sha256']:
+                  raise SystemExit('Formal inventory SHA-256 mismatch: ' + filename)
+              # Restore the SDK filename, including the unsanitized package version.
+              sdk_name = f'{name}-{pkg_version}.apk' if kind == 'apk' else f'{name}_{pkg_version}_{arch}.ipk'
+              dest = Path('packages') / ('aarch64_generic' if noarch else arch) / 'formal' / sdk_name
+              dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
           if files:
               raise SystemExit('Unexpected formal assets')
           if sums_file.exists():
               lines = sums_file.read_text().splitlines()
-              if len(lines) != 18 or set(lines) != {f'{h}  {f}' for f, h in hashes.items()}:
+              if len(lines) != expected_count or set(lines) != {f'{h}  {f}' for f, h in hashes.items()}:
                   raise SystemExit('Formal SHA256SUMS mismatch')
           else:
               print('Formal Release has no SHA256SUMS asset; computing all digests from downloaded packages')
           PY
+      - name: Build the signed-manifest verifier (also verify previews)
+        run: scripts/usign.sh "$RUNNER_TEMP/usign"
       - name: Preview stable current and previous; verify Release bytes
+        env:
+          USIGN: ${{ runner.temp }}/usign
         shell: bash
         run: |
           set -euo pipefail
@@ -162,7 +176,8 @@ jobs:
           # API/download errors fail closed rather than being mistaken for an empty channel.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > channel-releases.json
           python3 - <<'PY'
-          import json, subprocess, sys
+          import json, os, subprocess, sys
+          from scripts.formal_policy import check_published_packages
           from pathlib import Path
           sys.path.insert(0, 'publisher/tools')
           from channel import build
@@ -176,7 +191,9 @@ jobs:
               if stable['draft'] is not False or stable['prerelease'] is not False:
                   raise SystemExit('channel-stable is not a published formal channel')
               subprocess.run(['gh', 'release', 'download', 'channel-stable', '--dir', str(old)], check=True)
+              subprocess.run([os.environ['USIGN'], '-V', '-q', '-m', str(old / 'manifest.json'), '-P', 'keys'], check=True)
               previous = build.read_previous(old / 'manifest.json')
+              check_published_packages(previous, old)
               stable_only(previous)
 
           packages = Path('packages')
@@ -200,6 +217,11 @@ jobs:
           for name, candidate in built.items():
               entry = proposed['packages'][name]
               current, prior = entry['current'], entry.get('previous') or {}
+              before = (previous or {}).get('packages', {}).get(name, {})
+              old_current = before.get('current')
+              expected_prior = old_current if old_current and old_current['version'] != current['version'] else before.get('previous')
+              if prior != (expected_prior or {}):
+                  raise SystemExit('Previous package changed or lost: ' + name)
               print(f'{name}: current={current["version"]} previous={prior.get("version", "-")}')
               for arch in ('aarch64_generic', 'x86_64'):
                   slot = 'all' if name in build.ARCH_ALL else arch
@@ -220,18 +242,17 @@ jobs:
           original = builder.build_manifest
           def checked(packages, data, previous, *args, **kwargs):
               snapshot = Path('existing/manifest.json')
-              if snapshot.exists() and previous != json.loads(snapshot.read_text()):
+              if previous != (json.loads(snapshot.read_text()) if snapshot.exists() else None):
                   raise ValueError('Published manifest changed after preflight')
               manifest, assets, ignored = original(packages, data, previous, *args, **kwargs)
+              if manifest['packages'] != json.loads(Path('preflight/manifest.json').read_text())['packages']:
+                  raise ValueError('Package entries changed after preflight')
               stable_only(manifest)
               return manifest, assets, ignored
 
           builder.build_manifest = checked
           raise SystemExit(builder.main())
           PY
-      - name: Build the signed-manifest verifier (no compilation of the app)
-        if: ${{ !inputs.dry_run }}
-        run: scripts/usign.sh "$RUNNER_TEMP/usign"
       - name: Sign and publish verified packages
         if: ${{ !inputs.dry_run }}
         env:
@@ -240,7 +261,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f existing/manifest.json ]]; then
-            "$USIGN" -V -q -m existing/manifest.json -P keys
-          fi
           scripts/publish.sh publisher packages

@@ -35,7 +35,13 @@ DNS 仓库的 Release 只服务人工下载，不作为通道的预构建包来�
 
 签名私钥只在 Actions Secret `USIGN_SECRET_KEY` 中，PR 与非 `main` 分支的运行拿不到，也不发布。
 
-## RC 原样晋升（T11.12）
+## 正式 Release 写入 stable
+
+`publish-channel.yml` 只接收正式 tag。v1.3.1-r5 之前的六包矩阵为 18 个文件；从该版开始后端按 `aarch64_generic`、`x86_64` 分包，只有 LuCI 和中文翻译共享，合计 20 个文件。两种布局都验证 24 个设备槽；`SHA256SUMS` 若存在则单独校验，不计入包数。预览也先验签并核对现有 current/previous 包字节。跨布局滚动不改写 previous 的 `all`，相同版本重新发布不得替换字节或移走 previous。
+
+离线回归：在本仓库运行 `PYTHONDONTWRITEBYTECODE=1 python3 tests/formal.py ../aether-proxy`（需 app 的本地 v1.3.1-r4 tag）。
+
+## 历史：RC 原样晋升（T11.12，已取代）
 
 在 **main** 手动运行 `.github/workflows/promote.yml`，输入 app 已验收的 `rc_tag`（如 `v0.6.3-rc1`）。这是新增路径；原 `packages.yml` / `data.yml` 行为保留，不要为晋升再次触发 SDK 构建。
 

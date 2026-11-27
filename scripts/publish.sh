@@ -41,13 +41,12 @@ release_assets() {
 # 1. The published manifest is the base for current/previous; it must verify like on a device.
 previous=()
 if gh release view "$tag" >/dev/null 2>&1; then
-	if gh release download "$tag" -p manifest.json -p manifest.json.sig -D "$work/prev" 2>/dev/null; then
-		"$usign" -V -q -m "$work/prev/manifest.json" -P "$keys" || {
-			echo "error: the published manifest does not verify with keys/" >&2
-			exit 1
-		}
-		previous=(--previous "$work/prev/manifest.json")
-	fi
+	gh release download "$tag" -p manifest.json -p manifest.json.sig -D "$work/prev"
+	"$usign" -V -q -m "$work/prev/manifest.json" -P "$keys" || {
+		echo "error: the published manifest does not verify with keys/" >&2
+		exit 1
+	}
+	previous=(--previous "$work/prev/manifest.json")
 else
 	# Only used when the release is first created; edit later notes on GitHub (gh release edit).
 	gh release create "$tag" --title "aether-proxy channel (stable)" --latest=false \
